@@ -1,0 +1,360 @@
+// Prisma schema for the "one source, many videos" POC.
+//
+// SQLite keeps the whole workflow runnable locally with no external services.
+// The database is the source of truth for workflow state: refreshing the
+// browser reconstructs every screen from these tables.
+//
+// IMPORTANT BUSINESS RULE (see lib/domain/jobs.ts and tests/video-jobs.test.ts):
+// Each VideoJob represents exactly one independent concept and one final video.
+// Never merge multiple concepts into a single VideoJob or a single final video.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// One piece of user-provided content, normalised to plain text.
+/// sourceType: DOCUMENT | WORDPRESS | YOUTUBE
+/// status:     UPLOADING | EXTRACTING | READY | FAILED
+model SourceDocument {
+  id               String  @id @default(cuid())
+  sourceType       String
+  sourceName       String
+  sourceUrl        String?
+  originalFileName String?
+  title            String?
+  author           String?
+  extractedText    String  @default("")
+  /// GPT-condensed representation of very long sources (null when not needed).
+  condensedText    String?
+  /// How the text was obtained, e.g. "pdf-parse", "wp-rest", "youtube-captions", "transcription".
+  extractionMethod String?
+  language         String?
+  wordCount        Int     @default(0)
+  characterCount   Int     @default(0)
+  status           String
+  errorMessage     String?
+  errorDetail      String?
+  /// True for rows created by the seed script. Shown as "Demo data" in the UI.
+  isDemo           Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  analyses ContentAnalysis[]
+  concepts VideoConcept[]
+  batches  VideoBatch[]
+  costs    CostRecord[]
+
+  @@index([createdAt])
+}
+
+/// status: RUNNING | READY | FAILED
+model ContentAnalysis {
+  id               String  @id @default(cuid())
+  sourceDocumentId String
+  summary          String?
+  /// JSON arrays/objects, stored as strings because SQLite has no JSON type.
+  keyTopics        String?
+  themes           String?
+  facts            String?
+  audienceInsights String?
+  analysisJson     String?
+  provider         String?
+  model            String?
+  promptVersion    String?
+  status           String
+  errorMessage     String?
+  errorDetail      String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sourceDocument SourceDocument @relation(fields: [sourceDocumentId], references: [id], onDelete: Cascade)
+
+  @@index([sourceDocumentId])
+}
+
+/// A video angle found in the source. Once `userEdited` is set the row holds
+/// the user's version and regeneration never overwrites it silently.
+model VideoConcept {
+  id                     String  @id @default(cuid())
+  sourceDocumentId       String
+  analysisId             String?
+  title                  String
+  description            String
+  videoAngle             String
+  whyThisWorks           String
+  /// JSON string[]
+  keyTopics              String
+  targetAudience         String
+  suggestedHook          String
+  suggestedFormat        String
+  estimatedDuration      Int
+  /// Optional free-text the user adds while editing the concept.
+  additionalInstructions String?
+  userEdited             Boolean @default(false)
+  selected               Boolean @default(false)
+  displayOrder           Int     @default(0)
+  promptVersion          String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sourceDocument SourceDocument @relation(fields: [sourceDocumentId], references: [id], onDelete: Cascade)
+  jobs           VideoJob[]
+
+  @@index([sourceDocumentId, displayOrder])
+}
+
+/// Grouping only. Every VideoJob inside stays fully independent.
+/// status is a cached derivation of its jobs: DRAFT | PLANNING | PLANS_READY |
+/// GENERATING | COMPLETED | PARTIAL_SUCCESS | FAILED
+model VideoBatch {
+  id               String  @id @default(cuid())
+  sourceDocumentId String
+  status           String  @default("DRAFT")
+  selectedCount    Int
+  estimatedCost    Float?
+  actualCost       Float?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sourceDocument SourceDocument @relation(fields: [sourceDocumentId], references: [id], onDelete: Cascade)
+  jobs           VideoJob[]
+
+  @@index([sourceDocumentId])
+  @@index([createdAt])
+}
+
+/// ONE concept -> ONE job -> ONE final video. Never more.
+/// status: DRAFT | PLAN_GENERATING | PLAN_READY | PLAN_EDITED | CONFIRMED |
+///         SCENE_PLANNING | GENERATING | ASSEMBLING | COMPLETED | FAILED | CANCELLED
+/// failedStage (when FAILED): PLAN | SCENE_PLAN | GENERATION | ASSEMBLY
+model VideoJob {
+  id                String  @id @default(cuid())
+  batchId           String
+  conceptId         String
+  /// 1-based position inside the batch, for "Video 1 / Video 2" labels.
+  position          Int
+  status            String  @default("DRAFT")
+  failedStage       String?
+  userInstructions  String?
+  currentPlanId     String?
+  finalAssetId      String?
+  requestedDuration Int
+  aspectRatio       String
+  resolution        String
+  videoModel        String
+  /// Target platform preset id (e.g. "instagram_reels"), or null for no specific platform.
+  /// See lib/config/platforms.ts for the definitions this points at.
+  platform          String?
+  /// Video category id (e.g. "how_to"), or null. See lib/config/videoContext.ts.
+  category          String?
+  /// Video style id (e.g. "talking_head"), or null. See lib/config/videoContext.ts.
+  style             String?
+  /// null = the normal document-based flow. Otherwise how this job's one
+  /// scene was generated: IMAGE_TO_VIDEO (reference image on disk) |
+  /// VIDEO_EDIT_UPLOAD (edited video on disk) | VIDEO_EDIT_EXISTING (edits
+  /// another job's scene via editSourceOperationId). See
+  /// lib/services/directGenerationService.ts.
+  creationMethod    String?
+  /// VIDEO_EDIT_EXISTING only: the source scene's own operation id, reused
+  /// as Gemini Omni Flash's previous_interaction_id so the edit applies to
+  /// that exact generation rather than re-uploading a file.
+  editSourceOperationId String?
+  /// IMAGE_TO_VIDEO / VIDEO_EDIT_UPLOAD only: the uploaded reference file's
+  /// real mime type (e.g. "image/jpeg"), so it can be read back and sent to
+  /// the video model correctly. The file itself lives at
+  /// public/generated-videos/<jobId>/reference.<ext>.
+  referenceMimeType String?
+  estimatedCost     Float?
+  actualCost        Float?
+  errorMessage      String?
+  errorDetail       String?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  startedAt   DateTime?
+  completedAt DateTime?
+
+  batch    VideoBatch          @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  concept  VideoConcept        @relation(fields: [conceptId], references: [id], onDelete: Cascade)
+  plans    VideoPlan[]
+  scenes   VideoScene[]
+  attempts GenerationAttempt[]
+  assets   VideoAsset[]
+  costs    CostRecord[]
+
+  @@index([batchId, position])
+  @@index([conceptId])
+  @@index([status])
+}
+
+/// A versioned plan. Only one version is current (VideoJob.currentPlanId).
+/// status: DRAFT | CONFIRMED | SUPERSEDED
+model VideoPlan {
+  id             String  @id @default(cuid())
+  videoJobId     String
+  version        Int
+  /// Full structured plan (scenes included) as JSON.
+  planJson       String
+  title          String
+  objective      String?
+  targetAudience String?
+  duration       Int
+  tone           String?
+  visualStyle    String?
+  hook           String?
+  script         String?
+  cta            String?
+  status         String  @default("DRAFT")
+  userEdited     Boolean @default(false)
+  provider       String?
+  model          String?
+  promptVersion  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  job VideoJob @relation(fields: [videoJobId], references: [id], onDelete: Cascade)
+
+  @@unique([videoJobId, version])
+}
+
+/// Veo-ready scene specification. Tracked independently so a single scene can
+/// be retried without touching its siblings.
+/// status: PENDING | GENERATING | DOWNLOADING | COMPLETED | FAILED
+model VideoScene {
+  id             String    @id @default(cuid())
+  videoJobId     String
+  sceneIndex     Int
+  duration       Int
+  narration      String?
+  visualPrompt   String
+  camera         String?
+  lighting       String?
+  environment    String?
+  characters     String?
+  continuity     String?
+  transition     String?
+  status         String    @default("PENDING")
+  veoOperationId String?
+  assetId        String?
+  errorMessage   String?
+  errorDetail    String?
+  /// True for a scene added by the "Extend video" action. Generation uses the
+  /// PREVIOUS scene's finished clip as Veo's extend-video source instead of
+  /// generating from the prompt alone (Veo forces 8s/720p for these).
+  isExtension    Boolean   @default(false)
+  startedAt      DateTime?
+  completedAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  job      VideoJob            @relation(fields: [videoJobId], references: [id], onDelete: Cascade)
+  attempts GenerationAttempt[]
+  assets   VideoAsset[]
+  costs    CostRecord[]
+
+  @@unique([videoJobId, sceneIndex])
+}
+
+/// Every external call (LLM, Veo, transcription, assembly) is recorded here.
+/// kind:   CONTENT_ANALYSIS | CONDENSE | CONCEPTS | VIDEO_PLAN | SCENE_PLAN | VEO_CLIP | TRANSCRIPTION | ASSEMBLY
+/// status: STARTED | COMPLETED | FAILED
+model GenerationAttempt {
+  id               String    @id @default(cuid())
+  videoJobId       String?
+  sceneId          String?
+  sourceDocumentId String?
+  kind             String
+  provider         String
+  model            String?
+  operationId      String?
+  requestMetadata  String?
+  status           String
+  attemptNumber    Int       @default(1)
+  inputTokens      Int?
+  outputTokens     Int?
+  estimatedCost    Float?
+  actualCost       Float?
+  errorMessage     String?
+  errorDetail      String?
+  startedAt        DateTime  @default(now())
+  completedAt      DateTime?
+
+  job   VideoJob?   @relation(fields: [videoJobId], references: [id], onDelete: Cascade)
+  scene VideoScene? @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+
+  @@index([videoJobId])
+  @@index([sceneId])
+  @@index([sourceDocumentId])
+}
+
+/// A file on local disk. assetType: SCENE | FINAL_VIDEO. status: READY | MISSING
+model VideoAsset {
+  id         String  @id @default(cuid())
+  videoJobId String
+  sceneId    String?
+  assetType  String
+  /// Public URL path, e.g. /generated-videos/<jobId>/final.mp4
+  filePath   String
+  duration   Float?
+  width      Int?
+  height     Int?
+  format     String  @default("mp4")
+  fileSize   Int?
+  status     String  @default("READY")
+  /// True when the file was produced by the demo provider (never by Veo).
+  isDemo     Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  job   VideoJob    @relation(fields: [videoJobId], references: [id], onDelete: Cascade)
+  scene VideoScene? @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+
+  @@index([videoJobId])
+}
+
+/// Money. kind: ESTIMATE | ACTUAL.
+/// category: CONTENT_ANALYSIS | CONDENSE | CONCEPTS | VIDEO_PLAN | SCENE_PLAN | VEO | TRANSCRIPTION | ASSEMBLY
+/// basis explains the formula in words so nothing is hidden.
+model CostRecord {
+  id               String  @id @default(cuid())
+  sourceDocumentId String?
+  videoJobId       String?
+  sceneId          String?
+  attemptId        String?
+  category         String
+  kind             String
+  amountUsd        Float
+  basis            String
+  provider         String?
+  model            String?
+  inputTokens      Int?
+  outputTokens     Int?
+  seconds          Float?
+
+  createdAt DateTime @default(now())
+
+  source SourceDocument? @relation(fields: [sourceDocumentId], references: [id], onDelete: Cascade)
+  job    VideoJob?       @relation(fields: [videoJobId], references: [id], onDelete: Cascade)
+  scene  VideoScene?     @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+
+  @@index([sourceDocumentId])
+  @@index([videoJobId])
+}
+
+/// Small key/value store for POC-level defaults (no accounts, no roles).
+model ApplicationSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}

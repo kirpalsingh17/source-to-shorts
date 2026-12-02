@@ -1,0 +1,35 @@
+# dependencies
+/node_modules
+
+# next.js
+/.next/
+/.next*
+/out/
+/build
+
+# Local secrets and configuration
+.env.local
+.env*.local
+.env*
+!.env.example
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+
+# local sqlite database
+/prisma/*.db
+/prisma/*.db-journal
+/prisma/*.db-wal
+/prisma/*.db-shm
+/tests/tmp/
+
+# generated videos + uploaded sources (local only)
+/public/generated-videos/*
+!/public/generated-videos/.gitkeep
+/storage/*
+!/storage/.gitkeep
+
+# coverage / misc
+/coverage
+.DS_Store
